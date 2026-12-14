@@ -288,7 +288,9 @@ A Pod that still holds admitted members is never reset, so its failed members wa
 `reset-pod` and an engine that can `Restart`, the controller instead restarts those members in place, once per
 incident. It records them in `incident.restarted`, forgets their old IDs, saves, and then calls `Restart`. The
 restarted members come back as candidates and join through a grow. If the call fails, or a restarted member
-cannot join, the incident closes as `Shrunk` and the other members keep serving.
+cannot join, the incident closes as `Shrunk` and the other members keep serving. If the leader stops after the
+save and before the call, its successor still sees the same members stranded and sends the call again. The engine
+must ignore a repeated call for a member it already restarted.
 
 | `--ft-capacity-restore` | The failed Pod | When it cannot come back |
 |---|---|---|

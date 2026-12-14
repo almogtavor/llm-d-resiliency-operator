@@ -13,9 +13,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/controller/enginefault"
 	"github.com/llm-d/llm-d-resiliency-operator/internal/engine"
+	"github.com/llm-d/llm-d-resiliency-operator/internal/telemetry"
 )
 
 // sharedPod is four ranks in one Pod, started by a launcher that can restart one rank and launch it again.
@@ -26,6 +29,9 @@ type sharedPod struct {
 	launch [4]string
 	refuse bool
 	calls  []string
+	// crash drops the next restart call and keeps the journal the leader saved just before it.
+	crash bool
+	lost  []byte
 }
 
 func newSharedPod(t *testing.T) *sharedPod {
@@ -86,6 +92,10 @@ func (pod *sharedPod) serve(w http.ResponseWriter, req *http.Request) {
 		})
 	case action == "restart" && pod.refuse:
 		w.WriteHeader(http.StatusConflict)
+	case action == "restart" && pod.crash:
+		pod.crash = false
+		pod.lost, _, _ = pod.store.Load(req.Context()) //nolint:errcheck // A nil journal fails the test below.
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case action == "restart":
 		if body.Generation == pod.gen[rank] {
 			pod.gen[rank]++
@@ -179,5 +189,39 @@ func TestRefusedRestartLeavesSurvivorsServing(t *testing.T) {
 	}
 	if !served(&end) || pod.wl.resetCall != 0 || pod.wl.resetAll != 0 {
 		t.Fatalf("survivors were disturbed: %+v", end)
+	}
+}
+
+func TestRestartResumesAfterLeaderRestart(t *testing.T) {
+	t.Parallel()
+	pod := newSharedPod(t)
+	pod.crash = true
+	pod.fault(3)
+	pod.until("leader lost before the restart call", func(enginefault.Record) bool {
+		pod.mu.Lock()
+		defer pod.mu.Unlock()
+		return pod.lost != nil
+	})
+	_, version, err := pod.store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pod.store.Save(t.Context(), pod.lost, version); err != nil {
+		t.Fatal(err)
+	}
+	config := enginefault.Defaults()
+	config.PollInterval, config.DiagnosisTimeout, config.ApplyTimeout = time.Millisecond, time.Second, time.Second
+	pod.fsm, err = enginefault.New(t.Context(), pod.wl, pod.fleet.eng, pod.store, telemetry.New(logr.Discard(), time.Minute), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := pod.until("full capacity after the successor restarts the rank", func(r enginefault.Record) bool {
+		return served(&r) && r.LastIncident != nil
+	})
+	if inc := record.LastIncident; inc.Outcome != enginefault.Recovered || record.Members["dp3.1@id0"] != enginefault.Admitted {
+		t.Fatalf("unexpected incident: %+v, members %v", inc, record.Members)
+	}
+	if calls := pod.posted(); !slices.Equal(calls, []string{"/ranks/3/restart", "/ranks/3/restart", "/ranks/3"}) {
+		t.Fatalf("launcher calls %v", calls)
 	}
 }

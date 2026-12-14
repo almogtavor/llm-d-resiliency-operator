@@ -30,9 +30,10 @@ func (fsm *controller) restore(ctx context.Context, next *Record, current *view,
 	}
 	if inc := next.Incident; mode == RestoreResetPod && inc != nil && inc.TargetMembers > 0 {
 		// A Pod that still serves cannot be reset, so its failed members are restarted in place, once per incident.
+		// The same members are sent again only when a previous leader saved the restart and the call was lost.
 		if failed := stranded(next); len(failed) > 0 {
-			if fsm.eng.Capabilities().Restart && len(inc.Restarted) == 0 {
-				return fsm.restart(ctx, next, current, failed)
+			if fsm.eng.Capabilities().Restart && (len(inc.Restarted) == 0 || slices.Equal(failed, inc.Restarted)) {
+				return fsm.restart(ctx, next, current, failed, now)
 			}
 			fsm.closeIncident(next, Shrunk, now)
 		}
@@ -67,7 +68,7 @@ func (fsm *controller) restore(ctx context.Context, next *Record, current *view,
 	return nil
 }
 
-func (fsm *controller) restart(ctx context.Context, next *Record, current *view, ids []engine.MemberID) error {
+func (fsm *controller) restart(ctx context.Context, next *Record, current *view, ids []engine.MemberID, now time.Time) error {
 	if fsm.would(fmt.Sprintf("restart %v in place", ids)) {
 		return nil
 	}
@@ -79,7 +80,10 @@ func (fsm *controller) restart(ctx context.Context, next *Record, current *view,
 	if err := fsm.save(ctx, next); err != nil {
 		return err
 	}
-	fsm.called(fsm.eng.Restart(ctx, current.obs, ids))
+	if err := fsm.eng.Restart(ctx, current.obs, ids); err != nil {
+		fsm.called(err)
+		fsm.closeIncident(next, Shrunk, now)
+	}
 	return nil
 }
 

@@ -292,6 +292,8 @@ cannot join, the incident closes as `Shrunk` and the other members keep serving.
 save and before the call, its successor still sees the same members stranded and sends the call again. The engine
 must ignore a repeated call for a member it already restarted.
 
+![One member of a Pod fails and restarts in place while the others keep serving](../figures/restart-in-place.svg)
+
 | `--ft-capacity-restore` | The failed Pod | When it cannot come back |
 |---|---|---|
 | `reset-pod` (default) | reset once | the group serves with fewer members |
